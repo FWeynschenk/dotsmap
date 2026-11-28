@@ -354,7 +354,7 @@ function partitionDots(dotsData) {
 }
 
 function drawDots(dotsData, style) {
-    const { landShape, landSize, oceanShape, oceanSize, oceanColor, enableHover } = style;
+    const { landShape, landSize, oceanShape, oceanSize, oceanColor } = style;
 
     const svg = d3.select("#map");
     const mainGroup = svg.select("g"); // Assume main group exists
@@ -404,7 +404,8 @@ function drawDots(dotsData, style) {
     // it's serialized for download.
     const dataUrl = canvas.toDataURL("image/png");
 
-    dotsGroup.append("image")
+    const image = dotsGroup.append("image")
+        .attr("class", "dots-image")
         .attr("href", dataUrl)
         .attr("xlink:href", dataUrl) // compatibility for SVG-as-<img> PNG export
         .attr("x", 0)
@@ -412,16 +413,23 @@ function drawDots(dotsData, style) {
         .attr("width", width)
         .attr("height", height)
         .attr("preserveAspectRatio", "none")
-        .attr("opacity", 0.8)
+        .attr("opacity", DOTS_OPACITY)
         .attr("pointer-events", "none");
 
-    if (enableHover) {
-        setupDotHover(svg, dotsGroup, dotsData, landSize, oceanSize);
-    }
+    // Always wired: the Tooltips / Highlight toggles are read live on each move,
+    // so flipping them needs no re-render.
+    setupDotHover(svg, dotsGroup, image, dotsData, style);
 }
 
+const DOTS_OPACITY = 0.8;
+const DOTS_DIMMED_OPACITY = 0.35;
+
 // A single delegated mousemove handler + quadtree replaces per-dot listeners.
-function setupDotHover(svg, dotsGroup, dotsData, landSize, oceanSize) {
+function setupDotHover(svg, dotsGroup, image, dotsData, style) {
+    const { landShape, landSize, oceanSize, spacing } = style;
+    const tooltipToggle = document.getElementById("enableHover");
+    const highlightToggle = document.getElementById("highlightCountry");
+
     let tooltip = d3.select("body").select(".dot-tooltip");
     if (tooltip.empty()) {
         tooltip = d3.select("body").append("div")
@@ -437,17 +445,70 @@ function setupDotHover(svg, dotsGroup, dotsData, landSize, oceanSize) {
         .y(d => d.y)
         .addAll(dotsData);
 
+    // Whole-country highlight: the hovered country's dots redrawn on top at full
+    // opacity while the raster layer is dimmed. One <path> per country, built
+    // lazily and cached, so re-hovering a country is just an attribute swap.
+    const countryHighlight = dotsGroup.append("path")
+        .attr("class", "hover-only")
+        .style("visibility", "hidden")
+        .style("pointer-events", "none");
+
     // Highlight ring that follows the hovered dot (one element, repositioned).
     const highlight = dotsGroup.append("circle")
+        .attr("class", "hover-only")
         .attr("fill", "none")
         .attr("stroke", "#000")
         .attr("stroke-width", 1)
         .style("visibility", "hidden")
         .style("pointer-events", "none");
 
-    const searchRadius = Math.max(landSize, oceanSize, 4) * 2;
+    let dotsByCountry = null;
+    const pathCache = new Map();
+    let highlighted = null;
+
+    function countryPathD(name) {
+        let d = pathCache.get(name);
+        if (d === undefined) {
+            if (!dotsByCountry) {
+                dotsByCountry = d3.group(dotsData.filter(p => p.countryName), p => p.countryName);
+            }
+            const dots = dotsByCountry.get(name) || [];
+            d = dots.map(p => shapePathD(landShape, p.x, p.y, landSize)).join("");
+            pathCache.set(name, d);
+        }
+        return d;
+    }
+
+    function setCountryHighlight(name) {
+        if (name === highlighted) return;
+        highlighted = name;
+        if (!name) {
+            countryHighlight.style("visibility", "hidden");
+            image.attr("opacity", DOTS_OPACITY);
+            return;
+        }
+        countryHighlight
+            .attr("d", countryPathD(name))
+            .attr("fill", countryColors.get(name) || OCEAN_DOT_COLOR)
+            .style("visibility", "visible");
+        image.attr("opacity", DOTS_DIMMED_OPACITY);
+    }
+
+    function clearHover() {
+        tooltip.style("visibility", "hidden");
+        highlight.style("visibility", "hidden");
+        setCountryHighlight(null);
+    }
+
+    // At least the grid spacing so the cursor never "falls through" the gaps
+    // between dots, which would make the country highlight flicker.
+    const searchRadius = Math.max(landSize * 2, oceanSize * 2, 8, spacing || 0);
 
     svg.on("mousemove.dots", function(event) {
+        const showTooltip = tooltipToggle && tooltipToggle.checked;
+        const showCountry = highlightToggle && highlightToggle.checked;
+        if (!showTooltip && !showCountry) { clearHover(); return; }
+
         // d3.pointer maps the screen event into the SVG's viewBox coordinate
         // system (accounting for preserveAspectRatio scaling), which is the
         // space the dots live in.
@@ -455,6 +516,13 @@ function setupDotHover(svg, dotsGroup, dotsData, landSize, oceanSize) {
         const found = quadtree.find(mx, my, searchRadius);
 
         if (!found) {
+            clearHover();
+            return;
+        }
+
+        setCountryHighlight(showCountry ? found.countryName : null);
+
+        if (!showTooltip) {
             tooltip.style("visibility", "hidden");
             highlight.style("visibility", "hidden");
             return;
@@ -479,10 +547,7 @@ function setupDotHover(svg, dotsGroup, dotsData, landSize, oceanSize) {
             .style("visibility", "visible");
     });
 
-    svg.on("mouseleave.dots", function() {
-        tooltip.style("visibility", "hidden");
-        highlight.style("visibility", "hidden");
-    });
+    svg.on("mouseleave.dots", clearHover);
 }
 
 function updateMap() {
@@ -506,7 +571,6 @@ function updateMap() {
     const showDots = document.getElementById("showDots").checked;
     const showGraticules = document.getElementById("showGraticules").checked;
     const showOceanDots = document.getElementById("showOceanDots").checked;
-    const enableHover = document.getElementById("enableHover").checked;
 
     // Determine the active crop region (null = whole world). Borders, dots and
     // the projection fit are all derived from the same selection so they align.
@@ -604,7 +668,6 @@ function updateMap() {
             oceanDotShape,
             oceanDotSize,
             oceanDotColor,
-            enableHover,
             selectedIndices: selection ? selection.indices : null,
             region: regionKey
         });
@@ -628,7 +691,7 @@ async function calculateDotsOptimized(params) {
         oceanShape: params.oceanDotShape,
         oceanSize: params.oceanDotSize,
         oceanColor: params.oceanDotColor,
-        enableHover: params.enableHover
+        spacing: params.spacing
     };
 
     // Check cache first
@@ -755,7 +818,7 @@ function setupAutoUpdate() {
         "projection", "renderWidth", "renderHeight", "spacing", "packing", "dotSize",
         "landDotShape", "oceanDotShape", "oceanDotSize", "oceanDotColor",
         "showBg", "bgColor", "baseColor", "rainbowSeed", "showDots", "showOceanDots", "showCountries",
-        "showOcean", "showOutline", "showGraticules", "enableHover"
+        "showOcean", "showOutline", "showGraticules"
     ];
     autoUpdateIds.forEach(id => {
         const el = document.getElementById(id);
@@ -858,6 +921,14 @@ async function initializeApplication() {
     }
 }
 
+// Strip transient hover state (country highlight, ring, dimming) from a clone
+// so an export never captures whatever the cursor happened to be over.
+function stripHoverState(svgClone) {
+    svgClone.querySelectorAll('.hover-only').forEach(el => el.remove());
+    const img = svgClone.querySelector('.dots-image');
+    if (img) img.setAttribute('opacity', String(DOTS_OPACITY));
+}
+
 // Replace the rasterized dots <image> inside a cloned SVG with vector <path>
 // elements (one per color), so the exported SVG has real scalable dots.
 function replaceRasterDotsWithVectors(svgClone) {
@@ -907,6 +978,7 @@ function downloadAsSVG() {
     svgClone.setAttribute('width', width);
     svgClone.setAttribute('height', height);
     svgClone.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    stripHoverState(svgClone);
 
     // The live view draws dots to a raster <image> for speed; for the SVG export
     // we swap that out for true vector dots so the download is fully scalable.
@@ -943,7 +1015,8 @@ async function downloadAsPNG() {
         svgClone.setAttribute('width', width);
         svgClone.setAttribute('height', height);
         svgClone.setAttribute('viewBox', `0 0 ${width} ${height}`);
-        
+        stripHoverState(svgClone);
+
         // Serialize SVG
         const serializer = new XMLSerializer();
         const svgString = serializer.serializeToString(svgClone);
